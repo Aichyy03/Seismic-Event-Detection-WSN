@@ -1,11 +1,11 @@
 import os
-import h5py
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.metrics import make_scorer, recall_score
+from sklearn.model_selection import RepeatedStratifiedKFold, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 import joblib
 
 # -------------------------------------------------
@@ -77,6 +77,8 @@ def load_dataset(h5_path: str, meta_path: str, label: int) -> pd.DataFrame:
     Her trace için feature çıkarıp, label ekleyerek
     çok satırlı bir DataFrame döndürür.
     """
+    import h5py  # yalnızca ham veriden özellik çıkarırken gerekir
+
     print(f"Loading dataset from: {h5_path}")
 
     with h5py.File(h5_path, "r") as f:
@@ -109,58 +111,74 @@ def load_dataset(h5_path: str, meta_path: str, label: int) -> pd.DataFrame:
 
 
 # -------------------------------------------------
+# MODEL
+# -------------------------------------------------
+def build_model():
+    """
+    Veride deprem kayıtları gürültüden yaklaşık 8 kat fazla. Ağırlıklandırma
+    olmadan model her kayda "deprem" diyerek %88 doğruluk alıyor ama hiçbir
+    gürültüyü tanımıyor. class_weight="balanced" iki sınıfa eşit önem verir,
+    sığ ağaçlar da az sayıdaki gürültü kaydının ezberlenmesini önler.
+    """
+    return make_pipeline(
+        StandardScaler(),
+        RandomForestClassifier(
+            n_estimators=300,
+            max_depth=3,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        ),
+    )
+
+
+def evaluate(X, y):
+    """5 katlı çapraz doğrulamayı 5 kez tekrarlar ve ortalamaları yazar."""
+    scoring = {
+        "Balanced accuracy": "balanced_accuracy",
+        "Earthquakes found": "recall",
+        "Noise recognized": make_scorer(recall_score, pos_label=0),
+        "ROC AUC": "roc_auc",
+        "Accuracy": "accuracy",
+    }
+    folds = RepeatedStratifiedKFold(n_splits=5, n_repeats=5, random_state=42)
+    result = cross_validate(build_model(), X, y, cv=folds, scoring=scoring)
+
+    print(f"\nAlways answering 'earthquake' gives accuracy {y.mean():.2f}, balanced accuracy 0.50")
+    for name in scoring:
+        print(f"{name:<18} {result['test_' + name].mean():.2f}")
+
+
+# -------------------------------------------------
 # MAIN
 # -------------------------------------------------
-def main():
-    # Earthquake (label=1) ve Noise (label=0) datasetlerini yükle
+def load_records() -> pd.DataFrame:
+    """Ham dalga formları varsa özellikleri yeniden çıkarır, yoksa records.csv'yi okur."""
+    if not os.path.exists(EARTHQUAKE_H5):
+        print(f"Raw waveforms not found, using {RECORDS_CSV}")
+        return pd.read_csv(RECORDS_CSV)
+
     df_eq = load_dataset(EARTHQUAKE_H5, EARTHQUAKE_META, label=1)
     df_noise = load_dataset(NOISE_H5, NOISE_META, label=0)
+    df = pd.concat([df_eq, df_noise], ignore_index=True)
+    df.to_csv(RECORDS_CSV, index=False)
+    return df
 
-    # Tek DataFrame'de birleştir
-    df_all = pd.concat([df_eq, df_noise], ignore_index=True)
-    print("\nCombined dataset shape:", df_all.shape)
-    print(df_all[["trace_key", "label"]].head())
 
-    # Feature ve label ayır
-    feature_cols = [c for c in df_all.columns if c not in ["label", "trace_key"]]
-    X = df_all[feature_cols].values
-    y = df_all["label"].values
+def main():
+    df = load_records()
+    print("Records:", len(df), "| earthquake:", (df.label == 1).sum(), "| noise:", (df.label == 0).sum())
 
-    # Train-test split
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.3, random_state=42, stratify=y
-    )
+    X = df.drop(columns=["label", "trace_key"]).values
+    y = df["label"].values
 
-    # Ölçekleme
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
+    evaluate(X, y)
 
-    # Model
-    clf = RandomForestClassifier(
-        n_estimators=200,
-        random_state=42,
-        n_jobs=-1
-    )
-    clf.fit(X_train_scaled, y_train)
-
-    # Değerlendirme
-    y_pred = clf.predict(X_test_scaled)
-    print("\n=== Classification Report ===")
-    print(classification_report(y_test, y_pred, zero_division=0))
-    print("=== Confusion Matrix ===")
-    print(confusion_matrix(y_test, y_pred))
-
-    # Model ve scaler kaydet
-    joblib.dump(clf, MODEL_PATH)
+    # Yayınlanan model tüm kayıtlarla eğitilir
+    scaler, classifier = build_model().fit(X, y)
+    joblib.dump(classifier, MODEL_PATH)
     joblib.dump(scaler, SCALER_PATH)
-    print(f"\nModel saved to {MODEL_PATH}")
-    print(f"Scaler saved to {SCALER_PATH}")
-
-    # FastAPI CRUD için tüm kayıtları CSV'ye yaz
-    df_all.to_csv(RECORDS_CSV, index=False)
-    print(f"All records saved to {RECORDS_CSV}")
-    print("\nDone.")
+    print(f"\nSaved {MODEL_PATH} and {SCALER_PATH}")
 
 
 if __name__ == "__main__":
